@@ -71,6 +71,11 @@ class MainActivity : Activity() {
             setPadding(pad, pad * 2, pad, pad)
         }
         root.addView(TextView(this).apply { text = "Трансляция на планшеты"; textSize = 22f; gravity = Gravity.CENTER })
+        // Версия и номер сборки: сразу видно, какая версия установлена
+        root.addView(TextView(this).apply {
+            text = "Версия " + currentVersion() + " (сборка " + currentCode() + ")"
+            textSize = 12f; gravity = Gravity.CENTER
+        })
 
         wEdit = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("w", 1340).toString()); minEms = 4; gravity = Gravity.CENTER }
         hEdit = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("h", 800).toString()); minEms = 4; gravity = Gravity.CENTER }
@@ -274,6 +279,12 @@ class MainActivity : Activity() {
         hint.visibility = android.view.View.GONE
         stopBtn.visibility = android.view.View.GONE
         startBtn.text = "Создать сессию и начать трансляцию"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentCode(): Long {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        return if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
     }
 
     @Suppress("DEPRECATION")
