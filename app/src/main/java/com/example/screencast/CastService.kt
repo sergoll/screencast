@@ -48,6 +48,7 @@ class CastService : Service() {
         @Volatile var manualHidden = false // кнопка «Скрыть экран»
         @Volatile private var instance: CastService? = null
         fun refreshHidden() { instance?.let { s -> s.handler.post { s.applyHidden() } } }
+        fun clientCount(): Int = instance?.server?.clientCount ?: 0
     }
 
     private val thread = HandlerThread("cast").apply { start() }

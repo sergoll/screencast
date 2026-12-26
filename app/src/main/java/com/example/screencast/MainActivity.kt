@@ -6,6 +6,8 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -46,6 +48,8 @@ class MainActivity : Activity() {
     private lateinit var eventView: TextView
     private lateinit var hideBtn: Button
     private lateinit var a11yStatus: TextView
+    private lateinit var netStatus: TextView
+    private var ipWarn = false
     private var resuming = false
     private var startedAt = 0L
     private val ui = Handler(Looper.getMainLooper())
@@ -89,6 +93,7 @@ class MainActivity : Activity() {
             setOnClickListener { onResumeClicked() }
         }
         eventView = TextView(this).apply { textSize = 12f; gravity = Gravity.CENTER; setTextIsSelectable(true) }
+        netStatus = TextView(this).apply { textSize = 13f; gravity = Gravity.CENTER }
         qrView = ImageView(this).apply { adjustViewBounds = true }
         urlView = TextView(this).apply { textSize = 14f; gravity = Gravity.CENTER; setTextIsSelectable(true) }
         hint = TextView(this).apply {
@@ -97,7 +102,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
         }
         root.addView(sizeRow); root.addView(fillBox); root.addView(startBtn); root.addView(qrView, LinearLayout.LayoutParams(-1, -2))
-        root.addView(urlView); root.addView(hint); root.addView(resumeBtn); root.addView(stopBtn); root.addView(eventView)
+        root.addView(urlView); root.addView(netStatus); root.addView(hint); root.addView(resumeBtn); root.addView(stopBtn); root.addView(eventView)
 
         hideBtn = Button(this).apply {
             text = "Скрыть экран от планшетов"; visibility = android.view.View.GONE
@@ -151,6 +156,25 @@ class MainActivity : Activity() {
         } else if (!grace) {
             showIdle()
         }
+        // Домашняя сеть: следим за адресом телефона и числом подключённых планшетов
+        val ip = ipAddress()
+        val sessionUrl = prefs.getString("url", null)
+        if (CastService.running && sessionUrl != null && ip != null) {
+            val sessionIp = Uri.parse(sessionUrl).host
+            if (sessionIp != ip) {
+                // Роутер выдал телефону новый адрес: обновляем ссылку и QR
+                val newUrl = "http://" + ip + ":" + CastService.PORT + "/?t=" + (prefs.getString("token", "") ?: "")
+                prefs.edit().putString("url", newUrl).apply()
+                ipWarn = true
+                showSession(newUrl)
+            }
+        }
+        netStatus.text = when {
+            !CastService.running -> ""
+            ip == null -> "Нет Wi-Fi: подключите телефон к домашнему роутеру"
+            else -> "Сеть: " + ip + " · планшетов подключено: " + CastService.clientCount() +
+                (if (ipWarn) "\nАдрес телефона изменился. Отсканируйте новый QR-код на планшетах." else "")
+        }
         resumeBtn.visibility =
             if (CastService.running && CastService.paused) android.view.View.VISIBLE else android.view.View.GONE
         val ev = prefs.getString("event", null)
@@ -198,6 +222,7 @@ class MainActivity : Activity() {
         val w = wEdit.text.toString().toIntOrNull()?.coerceIn(200, 4000) ?: 1340
         val h = hEdit.text.toString().toIntOrNull()?.coerceIn(200, 4000) ?: 800
         prefs.edit().putInt("w", w).putInt("h", h).putBoolean("fill", fillBox.isChecked).apply()
+        ipWarn = false
         pendingToken = UUID.randomUUID().toString().replace("-", "").take(10)
         pendingUrl = "http://$ip:${CastService.PORT}/?t=$pendingToken"
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -317,6 +342,24 @@ class MainActivity : Activity() {
 
     /** IPv4 телефона в Wi-Fi (или при раздаче интернета с телефона). */
     private fun ipAddress(): String? {
+        // Сначала спрашиваем у системы, какой адрес у Wi-Fi / Ethernet: так не перепутаем с VPN и мобильной сетью
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            @Suppress("DEPRECATION")
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) continue
+                val lp = cm.getLinkProperties(n) ?: continue
+                val a = lp.linkAddresses.map { it.address }
+                    .filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress }
+                if (a != null) return a.hostAddress
+            }
+        } catch (_: Exception) {}
+        return ipFromInterfaces()   // запасной способ (например, при раздаче Wi-Fi с телефона)
+    }
+
+    private fun ipFromInterfaces(): String? {
         val found = mutableListOf<Pair<String, String>>()
         for (ni in NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()) {
             if (!ni.isUp || ni.isLoopback) continue

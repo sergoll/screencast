@@ -21,6 +21,7 @@ class CastServer(
     @Volatile private var held: ByteArray? = null   // последний кадр, снятый во время скрытия (не отправляется)
 
     val hasClients: Boolean get() = clients.isNotEmpty()
+    val clientCount: Int get() = clients.size
 
     override fun serve(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         val t = session.parameters["t"]?.firstOrNull()
