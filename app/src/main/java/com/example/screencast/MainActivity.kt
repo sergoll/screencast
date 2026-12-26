@@ -10,6 +10,9 @@ import android.net.Uri
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
@@ -39,6 +42,14 @@ class MainActivity : Activity() {
     private lateinit var wEdit: EditText
     private lateinit var hEdit: EditText
     private lateinit var fillBox: CheckBox
+    private lateinit var resumeBtn: Button
+    private lateinit var eventView: TextView
+    private var resuming = false
+    private var startedAt = 0L
+    private val ui = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() { refreshState(); ui.postDelayed(this, 1000) }
+    }
     private lateinit var updEdit: EditText
     private lateinit var updStatus: TextView
     private var pendingUrl = ""
@@ -71,6 +82,11 @@ class MainActivity : Activity() {
 
         startBtn = Button(this).apply { text = "Создать сессию и начать трансляцию"; setOnClickListener { onStartClicked() } }
         stopBtn = Button(this).apply { text = "Остановить"; setOnClickListener { onStopClicked() } }
+        resumeBtn = Button(this).apply {
+            text = "Возобновить трансляцию"; visibility = android.view.View.GONE
+            setOnClickListener { onResumeClicked() }
+        }
+        eventView = TextView(this).apply { textSize = 12f; gravity = Gravity.CENTER; setTextIsSelectable(true) }
         qrView = ImageView(this).apply { adjustViewBounds = true }
         urlView = TextView(this).apply { textSize = 14f; gravity = Gravity.CENTER; setTextIsSelectable(true) }
         hint = TextView(this).apply {
@@ -79,7 +95,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
         }
         root.addView(sizeRow); root.addView(fillBox); root.addView(startBtn); root.addView(qrView, LinearLayout.LayoutParams(-1, -2))
-        root.addView(urlView); root.addView(hint); root.addView(stopBtn)
+        root.addView(urlView); root.addView(hint); root.addView(resumeBtn); root.addView(stopBtn); root.addView(eventView)
 
         updEdit = EditText(this).apply {
             hint = "Адрес обновлений (GitHub Releases или JSON)"
@@ -98,8 +114,33 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        tick.run()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        ui.removeCallbacks(tick)
+    }
+
+    private fun refreshState() {
         val url = prefs.getString("url", null)
-        if (CastService.running && url != null) showSession(url) else showIdle()
+        val grace = SystemClock.elapsedRealtime() - startedAt < 5000
+        if (CastService.running && url != null) {
+            if (qrView.visibility != android.view.View.VISIBLE) showSession(url)
+        } else if (!grace) {
+            showIdle()
+        }
+        resumeBtn.visibility =
+            if (CastService.running && CastService.paused) android.view.View.VISIBLE else android.view.View.GONE
+        val ev = prefs.getString("event", null)
+        eventView.text = if (ev.isNullOrEmpty()) "" else "Последнее событие: " + ev
+    }
+
+    private fun onResumeClicked() {
+        resuming = true
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        @Suppress("DEPRECATION")
+        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
     }
 
     private fun onStartClicked() {
@@ -121,18 +162,23 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        val isResume = resuming
+        resuming = false
         if (requestCode != REQ_CAPTURE || resultCode != RESULT_OK || data == null) return
-        stopService(Intent(this, CastService::class.java))
+        if (!isResume) stopService(Intent(this, CastService::class.java))
         val i = Intent(this, CastService::class.java)
             .putExtra(CastService.EXTRA_CODE, resultCode)
             .putExtra(CastService.EXTRA_DATA, data)
-            .putExtra(CastService.EXTRA_TOKEN, pendingToken)
+            .putExtra(CastService.EXTRA_TOKEN, if (isResume) (prefs.getString("token", "") ?: "") else pendingToken)
             .putExtra(CastService.EXTRA_W, prefs.getInt("w", 1340))
             .putExtra(CastService.EXTRA_H, prefs.getInt("h", 800))
             .putExtra(CastService.EXTRA_FILL, prefs.getBoolean("fill", true))
         startForegroundService(i)
-        prefs.edit().putString("url", pendingUrl).apply()
-        showSession(pendingUrl)
+        startedAt = SystemClock.elapsedRealtime()
+        if (!isResume) {
+            prefs.edit().putString("url", pendingUrl).putString("token", pendingToken).apply()
+            showSession(pendingUrl)
+        }
     }
 
     private fun onStopClicked() {

@@ -3,6 +3,7 @@ package com.example.screencast
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -13,15 +14,20 @@ import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.Display
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class CastService : Service() {
 
@@ -35,35 +41,50 @@ class CastService : Service() {
         const val PORT = 8080
         private const val FPS = 25
         private const val JPEG_QUALITY = 60
-        @Volatile var running = false
+        @Volatile var running = false      // сессия активна (сервер работает)
+        @Volatile var paused = false       // захват экрана остановлен системой, ждём возобновления
     }
 
     private val thread = HandlerThread("cast").apply { start() }
     private val handler = Handler(thread.looper)
     private var projection: MediaProjection? = null
+    private var projCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var reader: ImageReader? = null
     private var server: CastServer? = null
     private lateinit var displayManager: DisplayManager
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private var boxW = 1340                // кадр вписывается в прямоугольник boxW x boxH
     private var boxH = 800
-    private var fill = true                // горизонтальный экран: обрезаем по пропорциям планшета, без чёрных полей
+    private var fill = true                // горизонтальный экран: обрезаем по пропорциям планшета
     private var cropW = 0
     private var cropH = 0
     private var curW = 0
     private var curH = 0
     private var lastSent = 0L
     private var pending = false
+    private var lastErr = ""
     private var bmp: Bitmap? = null
     private val out = ByteArrayOutputStream(256 * 1024)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // Если приложение упадёт, причина сохранится и будет видна на главном экране.
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try { event("Сбой приложения: " + e.javaClass.simpleName + ": " + e.message) } catch (_: Throwable) {}
+            prev?.uncaughtException(t, e)
+        }
+    }
+
     @Suppress("DEPRECATION")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) { stopSelf(); return START_NOT_STICKY }
-        startAsForeground()
+        startForegroundCompat(buildNotification(false))
 
         val code = intent.getIntExtra(EXTRA_CODE, 0)
         val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
@@ -75,40 +96,78 @@ class CastService : Service() {
         fill = intent.getBooleanExtra(EXTRA_FILL, true)
         if (data == null) { stopSelf(); return START_NOT_STICKY }
 
-        try {
-            val html = assets.open("player.html").bufferedReader().use { it.readText() }
-            server = CastServer(PORT, token, html).also { it.start(0, false) }
-        } catch (e: IOException) {
-            stopSelf(); return START_NOT_STICKY
+        // При возобновлении сервер уже работает: планшеты переподключатся сами, адрес и токен те же.
+        if (server == null) {
+            try {
+                val html = assets.open("player.html").bufferedReader().use { it.readText() }
+                server = CastServer(PORT, token, html).also { it.start(0, false) }
+            } catch (e: IOException) {
+                event("Не удалось запустить сервер: " + e.message)
+                stopSelf(); return START_NOT_STICKY
+            }
         }
+        server?.paused = false
 
         displayManager = getSystemService(DISPLAY_SERVICE) as DisplayManager
-        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projection = mpm.getMediaProjection(code, data).also {
-            // Обязательно на Android 14+: callback до createVirtualDisplay
-            it.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() { stopSelf() }
-            }, handler)
+        stopCapture()
+        try {
+            val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val proj = mpm.getMediaProjection(code, data)
+            projection = proj
+            val cb = object : MediaProjection.Callback() {
+                override fun onStop() { handler.post { onProjectionStopped() } }
+            }
+            projCallback = cb
+            proj.registerCallback(cb, handler)   // Android 14+: до createVirtualDisplay
+            startCapture()
+        } catch (e: Exception) {
+            event("Не удалось начать захват экрана: " + e.message)
+            stopSelf(); return START_NOT_STICKY
         }
-        startCapture()
+        paused = false
         running = true
+        acquireLocks()
+        event("Трансляция запущена")
         return START_NOT_STICKY
     }
 
-    private fun startAsForeground() {
+    private fun buildNotification(isPaused: Boolean): Notification {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
             NotificationChannel("cast", "Трансляция", NotificationManager.IMPORTANCE_LOW)
         )
-        val n = Notification.Builder(this, "cast")
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return Notification.Builder(this, "cast")
             .setContentTitle("ScreenCast")
-            .setContentText("Идёт трансляция экрана на планшеты")
+            .setContentText(
+                if (isPaused) "Трансляция приостановлена. Нажмите, чтобы возобновить"
+                else "Идёт трансляция экрана на планшеты"
+            )
             .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(open)
             .setOngoing(true)
             .build()
+    }
+
+    private fun startForegroundCompat(n: Notification) {
         if (Build.VERSION.SDK_INT >= 29)
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         else startForeground(1, n)
+    }
+
+    /** Система остановила захват экрана (звонок, блокировка и т. п.): сервер оставляем, ждём возобновления. */
+    private fun onProjectionStopped() {
+        if (projection == null) return
+        event("Система остановила захват экрана")
+        stopCapture()
+        paused = true
+        server?.paused = true
+        server?.broadcastText("paused")
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(1, buildNotification(true))
     }
 
     private fun computeSize(): Triple<Int, Int, Int> {
@@ -125,7 +184,6 @@ class CastService : Service() {
         val w = maxOf(2, (pw * scale).toInt() and 1.inv())
         val h = maxOf(2, (ph * scale).toInt() and 1.inv())
         if (cover) {
-            // центральная часть кадра с пропорциями планшета
             cropW = maxOf(2, minOf(w, (h * boxW.toFloat() / boxH).toInt()) and 1.inv())
             cropH = maxOf(2, minOf(h, (w * boxH.toFloat() / boxW).toInt()) and 1.inv())
         } else {
@@ -150,21 +208,43 @@ class CastService : Service() {
         displayManager.registerDisplayListener(displayListener, handler)
     }
 
-    /** Поворот экрана: меняем размер того же VirtualDisplay (создавать второй нельзя). */
+    private fun stopCapture() {
+        if (::displayManager.isInitialized) {
+            try { displayManager.unregisterDisplayListener(displayListener) } catch (_: Exception) {}
+        }
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { reader?.close() } catch (_: Exception) {}
+        reader = null
+        val p = projection
+        val cb = projCallback
+        projection = null
+        projCallback = null
+        if (p != null) {
+            try { if (cb != null) p.unregisterCallback(cb) } catch (_: Exception) {}
+            try { p.stop() } catch (_: Exception) {}
+        }
+    }
+
+    /** Поворот экрана и т. п.: меняем размер того же VirtualDisplay (создавать второй нельзя). */
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
         override fun onDisplayRemoved(id: Int) {}
         override fun onDisplayChanged(id: Int) {
             if (id != Display.DEFAULT_DISPLAY) return
-            val (w, h, dpi) = computeSize()
-            if (w == curW && h == curH) return
-            curW = w; curH = h
-            val old = reader
-            val r = newReader(w, h)
-            reader = r
-            virtualDisplay?.resize(w, h, dpi)
-            virtualDisplay?.surface = r.surface
-            old?.close()
+            try {
+                val (w, h, dpi) = computeSize()
+                if (w == curW && h == curH) return
+                curW = w; curH = h
+                val old = reader
+                val r = newReader(w, h)
+                reader = r
+                virtualDisplay?.resize(w, h, dpi)
+                virtualDisplay?.surface = r.surface
+                old?.close()
+            } catch (e: Exception) {
+                event("Ошибка смены размера: " + e.message)
+            }
         }
     }
 
@@ -200,18 +280,53 @@ class CastService : Service() {
             cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
             if (cropped !== b) cropped.recycle()
             server?.broadcast(out.toByteArray())
+        } catch (e: Exception) {
+            val m = e.javaClass.simpleName + ": " + e.message
+            if (m != lastErr) { lastErr = m; event("Ошибка кадра: " + m) }
         } finally {
             img.close()
         }
     }
 
+    // Не даём процессору и Wi-Fi засыпать, когда экран выключается (например, во время разговора).
+    @Suppress("DEPRECATION")
+    private fun acquireLocks() {
+        if (wakeLock == null) {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "screencast:cpu").apply {
+                setReferenceCounted(false); acquire()
+            }
+        }
+        if (wifiLock == null) {
+            val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wm.createWifiLock(mode, "screencast:wifi").apply {
+                setReferenceCounted(false); acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        try { wakeLock?.release() } catch (_: Exception) {}
+        try { wifiLock?.release() } catch (_: Exception) {}
+        wakeLock = null
+        wifiLock = null
+    }
+
+    /** Последнее событие показывается на главном экране приложения (для диагностики). */
+    private fun event(msg: String) {
+        val t = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        getSharedPreferences("cast", MODE_PRIVATE).edit().putString("event", t + " " + msg).commit()
+    }
+
     override fun onDestroy() {
         running = false
-        try { displayManager.unregisterDisplayListener(displayListener) } catch (_: Exception) {}
-        virtualDisplay?.release()
-        reader?.close()
-        projection?.stop()
+        paused = false
+        stopCapture()
         server?.stop()
+        server = null
+        releaseLocks()
         bmp?.recycle()
         thread.quitSafely()
         super.onDestroy()

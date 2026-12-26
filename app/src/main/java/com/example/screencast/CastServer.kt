@@ -16,6 +16,7 @@ class CastServer(
     private val clients = CopyOnWriteArraySet<Client>()
     private val pool = Executors.newCachedThreadPool()
     @Volatile private var lastFrame: ByteArray? = null
+    @Volatile var paused = false          // захват экрана приостановлен
 
     val hasClients: Boolean get() = clients.isNotEmpty()
 
@@ -39,6 +40,12 @@ class CastServer(
     fun broadcast(jpeg: ByteArray) {
         lastFrame = jpeg
         for (c in clients) push(c, jpeg)
+    }
+
+    fun broadcastText(msg: String) {
+        for (c in clients) pool.execute {
+            try { c.send(msg) } catch (e: IOException) { clients.remove(c) }
+        }
     }
 
     private fun push(c: Client, data: ByteArray) {
@@ -67,6 +74,9 @@ class CastServer(
         override fun onOpen() {
             clients.add(this)
             lastFrame?.let { push(this, it) }   // новый планшет сразу получает последний кадр
+            if (paused) pool.execute {
+                try { send("paused") } catch (e: IOException) { clients.remove(this) }
+            }
         }
 
         override fun onClose(

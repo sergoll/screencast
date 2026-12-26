@@ -38,6 +38,11 @@ function connect(){
   ws.binaryType='blob';
   ws.onopen=()=>{st.style.display='none'};
   ws.onmessage=async e=>{
+    if(typeof e.data==='string'){
+      if(e.data==='paused'){st.style.display='block'; st.textContent='Трансляция приостановлена на телефоне…'}
+      return;
+    }
+    st.style.display='none';
     const bmp=await createImageBitmap(e.data);
     q.push({bmp:bmp,t:performance.now()+delay});
     while(q.length>120){q.shift().bmp.close()}
