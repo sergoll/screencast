@@ -99,6 +99,7 @@ class MainActivity : Activity() {
         }
         eventView = TextView(this).apply { textSize = 12f; gravity = Gravity.CENTER; setTextIsSelectable(true) }
         netStatus = TextView(this).apply { textSize = 13f; gravity = Gravity.CENTER }
+        val ipBtn = Button(this).apply { text = "Адрес телефона: выбрать вручную…"; setOnClickListener { chooseIp() } }
         qrView = ImageView(this).apply { adjustViewBounds = true }
         urlView = TextView(this).apply { textSize = 14f; gravity = Gravity.CENTER; setTextIsSelectable(true) }
         hint = TextView(this).apply {
@@ -107,7 +108,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
         }
         root.addView(sizeRow); root.addView(fillBox); root.addView(startBtn); root.addView(qrView, LinearLayout.LayoutParams(-1, -2))
-        root.addView(urlView); root.addView(netStatus); root.addView(hint); root.addView(resumeBtn); root.addView(stopBtn); root.addView(eventView)
+        root.addView(urlView); root.addView(netStatus); root.addView(ipBtn); root.addView(hint); root.addView(resumeBtn); root.addView(stopBtn); root.addView(eventView)
 
         hideBtn = Button(this).apply {
             text = "Скрыть экран от планшетов"; visibility = android.view.View.GONE
@@ -179,7 +180,8 @@ class MainActivity : Activity() {
             !CastService.running -> ""
             ip == null -> "Нет Wi-Fi: подключите телефон к домашнему роутеру"
             else -> "Сеть: " + ip + " · планшетов подключено: " + CastService.clientCount() +
-                (if (ipWarn) "\nАдрес телефона изменился. Отсканируйте новый QR-код на планшетах." else "")
+                (if (ipWarn) "\nАдрес телефона изменился. Отсканируйте новый QR-код на планшетах." else "") +
+                (if (!isPrivate(ip)) "\nАдрес не похож на домашнюю сеть (VPN?). Отключите VPN или выберите адрес вручную." else "")
         }
         resumeBtn.visibility =
             if (CastService.running && CastService.paused) android.view.View.VISIBLE else android.view.View.GONE
@@ -222,7 +224,7 @@ class MainActivity : Activity() {
     private fun onStartClicked() {
         val ip = ipAddress()
         if (ip == null) {
-            Toast.makeText(this, "Нет Wi-Fi. Подключитесь к той же сети, что и планшеты.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Телефон не подключён к Wi-Fi. Подключите его к тому же роутеру, что и планшеты (мобильный интернет не подходит).", Toast.LENGTH_LONG).show()
             return
         }
         val w = wEdit.text.toString().toIntOrNull()?.coerceIn(200, 4000) ?: 1340
@@ -352,34 +354,68 @@ class MainActivity : Activity() {
         return bmp
     }
 
-    /** IPv4 телефона в Wi-Fi (или при раздаче интернета с телефона). */
+    /** IPv4 телефона в домашней сети: Wi-Fi или кабель. VPN и мобильная сеть не используются. */
     private fun ipAddress(): String? {
-        // Сначала спрашиваем у системы, какой адрес у Wi-Fi / Ethernet: так не перепутаем с VPN и мобильной сетью
+        // Адрес, выбранный вручную, если он ещё есть на телефоне
+        val o = prefs.getString("ip_override", null)
+        if (o != null && allAddresses().any { it.second == o }) return o
         try {
             val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
             @Suppress("DEPRECATION")
             for (n in cm.allNetworks) {
                 val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue   // VPN пропускаем
                 if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                     !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) continue
                 val lp = cm.getLinkProperties(n) ?: continue
-                val a = lp.linkAddresses.map { it.address }
-                    .filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress }
+                val addrs = lp.linkAddresses.map { it.address }.filterIsInstance<Inet4Address>()
+                    .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                val a = addrs.firstOrNull { it.isSiteLocalAddress } ?: addrs.firstOrNull()
                 if (a != null) return a.hostAddress
             }
         } catch (_: Exception) {}
         return ipFromInterfaces()   // запасной способ (например, при раздаче Wi-Fi с телефона)
     }
 
+    /** Запасной способ: только Wi-Fi, точка доступа и кабель. Мобильная сеть и VPN не подходят. */
     private fun ipFromInterfaces(): String? {
-        val found = mutableListOf<Pair<String, String>>()
+        val ok = Regex("^(wlan|swlan|ap|softap|eth|bridge|wigig)\\d*$")
+        for (ni in NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()) {
+            if (!ni.isUp || ni.isLoopback || !ok.matches(ni.name)) continue
+            for (a in ni.inetAddresses.toList()) {
+                if (a is Inet4Address && a.isSiteLocalAddress) return a.hostAddress
+            }
+        }
+        return null
+    }
+
+    /** Все IPv4-адреса телефона с именами интерфейсов (для ручного выбора). */
+    private fun allAddresses(): List<Pair<String, String>> {
+        val res = mutableListOf<Pair<String, String>>()
         for (ni in NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()) {
             if (!ni.isUp || ni.isLoopback) continue
             for (a in ni.inetAddresses.toList()) {
-                if (a is Inet4Address && a.isSiteLocalAddress) found.add(ni.name to a.hostAddress!!)
+                if (a is Inet4Address && !a.isLinkLocalAddress) res.add(ni.name to a.hostAddress!!)
             }
         }
-        val wifi = found.firstOrNull { it.first.startsWith("wlan") || it.first.startsWith("swlan") || it.first.startsWith("ap") }
-        return (wifi ?: found.firstOrNull())?.second
+        return res
+    }
+
+    private fun isPrivate(ip: String): Boolean =
+        try { java.net.InetAddress.getByName(ip).isSiteLocalAddress } catch (e: Exception) { true }
+
+    private fun chooseIp() {
+        val list = allAddresses()
+        val labels = mutableListOf("Автоматически (рекомендуется)")
+        list.forEach { labels.add(it.first + " — " + it.second) }
+        AlertDialog.Builder(this)
+            .setTitle("Адрес телефона в сети")
+            .setItems(labels.toTypedArray()) { _, i ->
+                if (i == 0) prefs.edit().remove("ip_override").apply()
+                else prefs.edit().putString("ip_override", list[i - 1].second).apply()
+                refreshState()
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
     }
 }
