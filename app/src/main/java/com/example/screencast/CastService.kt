@@ -192,10 +192,10 @@ class CastService : Service() {
         if (h == shownHidden) return
         shownHidden = h
         if (h) {
-            server?.setHidden(true)
+            server?.changeHidden(true)
         } else {
             lastSent = 0
-            server?.setHidden(false)
+            server?.changeHidden(false)
             forceFrame()
         }
         updateNotification()
