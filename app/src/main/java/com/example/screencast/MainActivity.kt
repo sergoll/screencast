@@ -44,6 +44,8 @@ class MainActivity : Activity() {
     private lateinit var fillBox: CheckBox
     private lateinit var resumeBtn: Button
     private lateinit var eventView: TextView
+    private lateinit var hideBtn: Button
+    private lateinit var a11yStatus: TextView
     private var resuming = false
     private var startedAt = 0L
     private val ui = Handler(Looper.getMainLooper())
@@ -97,6 +99,25 @@ class MainActivity : Activity() {
         root.addView(sizeRow); root.addView(fillBox); root.addView(startBtn); root.addView(qrView, LinearLayout.LayoutParams(-1, -2))
         root.addView(urlView); root.addView(hint); root.addView(resumeBtn); root.addView(stopBtn); root.addView(eventView)
 
+        hideBtn = Button(this).apply {
+            text = "Скрыть экран от планшетов"; visibility = android.view.View.GONE
+            setOnClickListener {
+                CastService.manualHidden = !CastService.manualHidden
+                CastService.refreshHidden()
+                refreshState()
+            }
+        }
+        a11yStatus = TextView(this).apply { textSize = 12f; gravity = Gravity.CENTER }
+        val a11yBtn = Button(this).apply {
+            text = "Включить автоскрытие паролей"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
+        val appsBtn = Button(this).apply {
+            text = "Скрывать при открытии приложений…"
+            setOnClickListener { chooseBlockedApps() }
+        }
+        root.addView(hideBtn); root.addView(a11yStatus); root.addView(a11yBtn); root.addView(appsBtn)
+
         updEdit = EditText(this).apply {
             hint = "Адрес обновлений (GitHub Releases или JSON)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -134,6 +155,31 @@ class MainActivity : Activity() {
             if (CastService.running && CastService.paused) android.view.View.VISIBLE else android.view.View.GONE
         val ev = prefs.getString("event", null)
         eventView.text = if (ev.isNullOrEmpty()) "" else "Последнее событие: " + ev
+        hideBtn.visibility = if (CastService.running) android.view.View.VISIBLE else android.view.View.GONE
+        hideBtn.text = if (CastService.manualHidden) "Показать экран планшетам" else "Скрыть экран от планшетов"
+        a11yStatus.text = if (PrivacyService.connected) "Автоскрытие паролей: включено"
+        else "Автоскрытие паролей: выключено. Включите службу «ScreenCast: скрытие паролей» в специальных возможностях."
+    }
+
+    @Suppress("DEPRECATION")
+    private fun chooseBlockedApps() {
+        val launch = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = packageManager.queryIntentActivities(launch, 0)
+            .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }
+            .filter { it.first != packageName }
+            .distinctBy { it.first }
+            .sortedBy { it.second.lowercase() }
+        val saved = prefs.getStringSet("block", emptySet()) ?: emptySet()
+        val checked = BooleanArray(apps.size) { apps[it].first in saved }
+        AlertDialog.Builder(this)
+            .setTitle("Скрывать экран в приложениях")
+            .setMultiChoiceItems(apps.map { it.second }.toTypedArray(), checked) { _, i, v -> checked[i] = v }
+            .setPositiveButton("Готово") { _, _ ->
+                val set = apps.indices.filter { checked[it] }.map { apps[it].first }.toSet()
+                prefs.edit().putStringSet("block", set).apply()
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
     }
 
     private fun onResumeClicked() {

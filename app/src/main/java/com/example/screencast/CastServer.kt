@@ -17,6 +17,8 @@ class CastServer(
     private val pool = Executors.newCachedThreadPool()
     @Volatile private var lastFrame: ByteArray? = null
     @Volatile var paused = false          // захват экрана приостановлен
+    @Volatile var screenHidden = false    // экран скрыт (пароли, список приложений, кнопка)
+    @Volatile private var held: ByteArray? = null   // последний кадр, снятый во время скрытия (не отправляется)
 
     val hasClients: Boolean get() = clients.isNotEmpty()
 
@@ -38,8 +40,31 @@ class CastServer(
     override fun openWebSocket(handshake: NanoHTTPD.IHTTPSession): NanoWSD.WebSocket = Client(handshake)
 
     fun broadcast(jpeg: ByteArray) {
+        if (screenHidden) return
         lastFrame = jpeg
         for (c in clients) push(c, jpeg)
+    }
+
+    fun hold(jpeg: ByteArray) { held = jpeg }
+
+    /** Скрыть/показать экран на планшетах. При показе сначала «visible», затем актуальный кадр. */
+    fun setHidden(h: Boolean) {
+        screenHidden = h
+        if (h) {
+            lastFrame = null
+            held = null
+            broadcastText("hidden")
+        } else {
+            val f = held
+            held = null
+            lastFrame = f
+            for (c in clients) pool.execute {
+                try {
+                    c.send("visible")
+                    if (f != null) c.send(f)
+                } catch (e: IOException) { clients.remove(c) }
+            }
+        }
     }
 
     fun broadcastText(msg: String) {
@@ -73,7 +98,9 @@ class CastServer(
 
         override fun onOpen() {
             clients.add(this)
-            lastFrame?.let { push(this, it) }   // новый планшет сразу получает последний кадр
+            if (screenHidden) pool.execute {
+                try { send("hidden") } catch (e: IOException) { clients.remove(this) }
+            } else lastFrame?.let { push(this, it) }   // новый планшет сразу получает последний кадр
             if (paused) pool.execute {
                 try { send("paused") } catch (e: IOException) { clients.remove(this) }
             }

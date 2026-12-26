@@ -43,6 +43,11 @@ class CastService : Service() {
         private const val JPEG_QUALITY = 60
         @Volatile var running = false      // сессия активна (сервер работает)
         @Volatile var paused = false       // захват экрана остановлен системой, ждём возобновления
+        const val ACTION_TOGGLE_HIDE = "com.example.screencast.TOGGLE_HIDE"
+        @Volatile var autoHidden = false   // пароли / приложения из списка (служба PrivacyService)
+        @Volatile var manualHidden = false // кнопка «Скрыть экран»
+        @Volatile private var instance: CastService? = null
+        fun refreshHidden() { instance?.let { s -> s.handler.post { s.applyHidden() } } }
     }
 
     private val thread = HandlerThread("cast").apply { start() }
@@ -66,6 +71,7 @@ class CastService : Service() {
     private var lastSent = 0L
     private var pending = false
     private var lastErr = ""
+    private var shownHidden = false
     private var bmp: Bitmap? = null
     private val out = ByteArrayOutputStream(256 * 1024)
 
@@ -73,6 +79,9 @@ class CastService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
+        autoHidden = false
+        manualHidden = false
         // Если приложение упадёт, причина сохранится и будет видна на главном экране.
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
@@ -84,7 +93,13 @@ class CastService : Service() {
     @Suppress("DEPRECATION")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) { stopSelf(); return START_NOT_STICKY }
-        startForegroundCompat(buildNotification(false))
+        if (intent.action == ACTION_TOGGLE_HIDE) {      // кнопка в уведомлении
+            if (!running) { stopSelf(); return START_NOT_STICKY }
+            manualHidden = !manualHidden
+            handler.post { applyHidden() }
+            return START_NOT_STICKY
+        }
+        startForegroundCompat(buildNotification())
 
         val code = intent.getIntExtra(EXTRA_CODE, 0)
         val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
@@ -126,12 +141,14 @@ class CastService : Service() {
         }
         paused = false
         running = true
+        updateNotification()
         acquireLocks()
         event("Трансляция запущена")
         return START_NOT_STICKY
     }
 
-    private fun buildNotification(isPaused: Boolean): Notification {
+    @Suppress("DEPRECATION")
+    private fun buildNotification(): Notification {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
             NotificationChannel("cast", "Трансляция", NotificationManager.IMPORTANCE_LOW)
@@ -140,16 +157,60 @@ class CastService : Service() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val toggle = PendingIntent.getService(
+            this, 1, Intent(this, CastService::class.java).setAction(ACTION_TOGGLE_HIDE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val text = when {
+            paused -> "Трансляция приостановлена. Нажмите, чтобы возобновить"
+            shownHidden -> "Экран скрыт от планшетов"
+            else -> "Идёт трансляция экрана на планшеты"
+        }
         return Notification.Builder(this, "cast")
             .setContentTitle("ScreenCast")
-            .setContentText(
-                if (isPaused) "Трансляция приостановлена. Нажмите, чтобы возобновить"
-                else "Идёт трансляция экрана на планшеты"
-            )
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(open)
+            .addAction(
+                android.R.drawable.ic_menu_view,
+                if (shownHidden) "Показать экран" else "Скрыть экран", toggle
+            )
             .setOngoing(true)
             .build()
+    }
+
+    private fun updateNotification() {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(1, buildNotification())
+    }
+
+    /** Скрытие экрана: пароли и приложения из списка (автоматически) либо кнопка (вручную). */
+    private fun applyHidden() {
+        val h = manualHidden || autoHidden
+        if (h == shownHidden) return
+        shownHidden = h
+        if (h) {
+            server?.setHidden(true)
+        } else {
+            lastSent = 0
+            server?.setHidden(false)
+            forceFrame()
+        }
+        updateNotification()
+    }
+
+    /** Новый ImageReader заставляет систему прислать свежий кадр, даже если экран не менялся. */
+    private fun forceFrame() {
+        try {
+            if (virtualDisplay == null) return
+            val old = reader
+            val r = newReader(curW, curH)
+            reader = r
+            virtualDisplay?.surface = r.surface
+            old?.close()
+        } catch (e: Exception) {
+            event("Ошибка обновления кадра: " + e.message)
+        }
     }
 
     private fun startForegroundCompat(n: Notification) {
@@ -166,8 +227,7 @@ class CastService : Service() {
         paused = true
         server?.paused = true
         server?.broadcastText("paused")
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(1, buildNotification(true))
+        updateNotification()
     }
 
     private fun computeSize(): Triple<Int, Int, Int> {
@@ -250,7 +310,7 @@ class CastService : Service() {
 
     private fun onFrame(r: ImageReader) {
         // Ограничение частоты кадров. Если планшетов нет, обновляем кадр раз в секунду.
-        val interval = if (server?.hasClients == true) 1000L / FPS else 1000L
+        val interval = if (shownHidden) 500L else if (server?.hasClients == true) 1000L / FPS else 1000L
         val wait = interval - (SystemClock.elapsedRealtime() - lastSent)
         if (wait > 0) {
             if (!pending) {
@@ -279,7 +339,8 @@ class CastService : Service() {
             out.reset()
             cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
             if (cropped !== b) cropped.recycle()
-            server?.broadcast(out.toByteArray())
+            val bytes = out.toByteArray()
+            if (shownHidden) server?.hold(bytes) else server?.broadcast(bytes)
         } catch (e: Exception) {
             val m = e.javaClass.simpleName + ": " + e.message
             if (m != lastErr) { lastErr = m; event("Ошибка кадра: " + m) }
@@ -323,6 +384,9 @@ class CastService : Service() {
     override fun onDestroy() {
         running = false
         paused = false
+        instance = null
+        autoHidden = false
+        manualHidden = false
         stopCapture()
         server?.stop()
         server = null

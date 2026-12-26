@@ -24,6 +24,7 @@ const c=document.getElementById('c'), g=c.getContext('2d');
 const d=document.getElementById('d'), v=document.getElementById('v');
 const st=document.getElementById('st'), ui=document.getElementById('ui');
 const q=[]; let delay=+localStorage.getItem('delay')||0;
+let epoch=0, hiddenFlag=false;
 d.value=delay; v.textContent=delay+' мс';
 d.oninput=()=>{delay=+d.value; v.textContent=delay+' мс'; localStorage.setItem('delay',delay)};
 document.getElementById('f').onclick=()=>{
@@ -39,11 +40,22 @@ function connect(){
   ws.onopen=()=>{st.style.display='none'};
   ws.onmessage=async e=>{
     if(typeof e.data==='string'){
+      epoch++;
       if(e.data==='paused'){st.style.display='block'; st.textContent='Трансляция приостановлена на телефоне…'}
+      else if(e.data==='hidden'){
+        hiddenFlag=true;
+        while(q.length){q.shift().bmp.close()}
+        g.fillStyle='#000'; g.fillRect(0,0,c.width,c.height);
+        st.style.display='block'; st.textContent='Конфиденциальная информация скрыта';
+      }
+      else if(e.data==='visible'){hiddenFlag=false; st.style.display='none'}
       return;
     }
-    st.style.display='none';
+    if(hiddenFlag) return;
+    const ep=epoch;
     const bmp=await createImageBitmap(e.data);
+    if(ep!==epoch||hiddenFlag){bmp.close(); return}
+    st.style.display='none';
     q.push({bmp:bmp,t:performance.now()+delay});
     while(q.length>120){q.shift().bmp.close()}
   };
