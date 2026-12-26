@@ -72,6 +72,7 @@ class CastService : Service() {
     private var pending = false
     private var lastErr = ""
     private var shownHidden = false
+    private var awaitFrame = false          // ждём первый кадр после смены размера
     private var bmp: Bitmap? = null
     private val out = ByteArrayOutputStream(256 * 1024)
 
@@ -258,6 +259,7 @@ class CastService : Service() {
         }
 
     private fun startCapture() {
+        pending = false
         val (w, h, dpi) = computeSize()
         curW = w; curH = h
         val r = newReader(w, h)
@@ -266,9 +268,12 @@ class CastService : Service() {
             "cast", w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, handler
         )
         displayManager.registerDisplayListener(displayListener, handler)
+        handler.postDelayed(watchdog, 1000)
     }
 
     private fun stopCapture() {
+        handler.removeCallbacks(watchdog)
+        handler.removeCallbacks(reconfigure)
         if (::displayManager.isInitialized) {
             try { displayManager.unregisterDisplayListener(displayListener) } catch (_: Exception) {}
         }
@@ -286,36 +291,61 @@ class CastService : Service() {
         }
     }
 
-    /** Поворот экрана и т. п.: меняем размер того же VirtualDisplay (создавать второй нельзя). */
+    private val reconfigure = Runnable { reconfigureIfNeeded() }
+
+    /** Раз в секунду сверяем размер экрана: если событие поворота потерялось, кадр всё равно исправится. */
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (projection == null) return
+            reconfigureIfNeeded()
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    /** Поворот экрана: события склеиваем (пауза 200 мс), затем меняем размер того же VirtualDisplay. */
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
         override fun onDisplayRemoved(id: Int) {}
         override fun onDisplayChanged(id: Int) {
             if (id != Display.DEFAULT_DISPLAY) return
-            try {
-                val (w, h, dpi) = computeSize()
-                if (w == curW && h == curH) return
-                curW = w; curH = h
-                val old = reader
-                val r = newReader(w, h)
-                reader = r
-                virtualDisplay?.resize(w, h, dpi)
-                virtualDisplay?.surface = r.surface
-                old?.close()
-            } catch (e: Exception) {
-                event("Ошибка смены размера: " + e.message)
-            }
+            handler.removeCallbacks(reconfigure)
+            handler.postDelayed(reconfigure, 200)
+        }
+    }
+
+    private fun reconfigureIfNeeded() {
+        if (virtualDisplay == null) return
+        try {
+            val (w, h, dpi) = computeSize()
+            if (w == curW && h == curH) return
+            curW = w; curH = h
+            val old = reader
+            val r = newReader(w, h)
+            reader = r
+            virtualDisplay?.resize(w, h, dpi)
+            virtualDisplay?.surface = r.surface
+            old?.close()
+            pending = false
+            lastSent = 0
+            awaitFrame = true
+            event("Размер кадра: " + w + "×" + h)
+            // забираем кадр после поворота; если его нет, просим систему прислать новый
+            handler.postDelayed({ reader?.let { onFrame(it) } }, 150)
+            handler.postDelayed({ if (awaitFrame) forceFrame() }, 800)
+        } catch (e: Exception) {
+            event("Ошибка смены размера: " + e.message)
         }
     }
 
     private fun onFrame(r: ImageReader) {
+        if (r !== reader) return            // кадр от старого ImageReader
         // Ограничение частоты кадров. Если планшетов нет, обновляем кадр раз в секунду.
         val interval = if (shownHidden) 500L else if (server?.hasClients == true) 1000L / FPS else 1000L
         val wait = interval - (SystemClock.elapsedRealtime() - lastSent)
         if (wait > 0) {
             if (!pending) {
                 pending = true
-                handler.postDelayed({ pending = false; onFrame(r) }, wait)
+                handler.postDelayed({ pending = false; reader?.let { onFrame(it) } }, wait)
             }
             return
         }
@@ -341,6 +371,7 @@ class CastService : Service() {
             if (cropped !== b) cropped.recycle()
             val bytes = out.toByteArray()
             if (shownHidden) server?.hold(bytes) else server?.broadcast(bytes)
+            awaitFrame = false
         } catch (e: Exception) {
             val m = e.javaClass.simpleName + ": " + e.message
             if (m != lastErr) { lastErr = m; event("Ошибка кадра: " + m) }
