@@ -106,6 +106,7 @@ class MainActivity : Activity() {
 
         hideBtn = Button(this).apply {
             text = "Скрыть экран от планшетов"; visibility = android.view.View.GONE
+            setTextColor(Color.rgb(211, 47, 47))
             setOnClickListener {
                 CastService.manualHidden = !CastService.manualHidden
                 CastService.refreshHidden()
