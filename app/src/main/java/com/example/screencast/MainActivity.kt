@@ -14,6 +14,7 @@ import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -37,6 +38,7 @@ class MainActivity : Activity() {
     private lateinit var stopBtn: Button
     private lateinit var wEdit: EditText
     private lateinit var hEdit: EditText
+    private lateinit var fillBox: CheckBox
     private lateinit var updEdit: EditText
     private lateinit var updStatus: TextView
     private var pendingUrl = ""
@@ -55,6 +57,10 @@ class MainActivity : Activity() {
 
         wEdit = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("w", 1340).toString()); minEms = 4; gravity = Gravity.CENTER }
         hEdit = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("h", 800).toString()); minEms = 4; gravity = Gravity.CENTER }
+        fillBox = CheckBox(this).apply {
+            text = "Заполнять экран планшета (обрезать края горизонтального видео)"
+            isChecked = prefs.getBoolean("fill", true)
+        }
         val sizeRow = LinearLayout(this).apply {
             gravity = Gravity.CENTER
             addView(TextView(context).apply { text = "Разрешение планшета: " })
@@ -72,7 +78,7 @@ class MainActivity : Activity() {
                 "В окне доступа к экрану выберите «Весь экран»."
             gravity = Gravity.CENTER
         }
-        root.addView(sizeRow); root.addView(startBtn); root.addView(qrView, LinearLayout.LayoutParams(-1, -2))
+        root.addView(sizeRow); root.addView(fillBox); root.addView(startBtn); root.addView(qrView, LinearLayout.LayoutParams(-1, -2))
         root.addView(urlView); root.addView(hint); root.addView(stopBtn)
 
         updEdit = EditText(this).apply {
@@ -104,7 +110,7 @@ class MainActivity : Activity() {
         }
         val w = wEdit.text.toString().toIntOrNull()?.coerceIn(200, 4000) ?: 1340
         val h = hEdit.text.toString().toIntOrNull()?.coerceIn(200, 4000) ?: 800
-        prefs.edit().putInt("w", w).putInt("h", h).apply()
+        prefs.edit().putInt("w", w).putInt("h", h).putBoolean("fill", fillBox.isChecked).apply()
         pendingToken = UUID.randomUUID().toString().replace("-", "").take(10)
         pendingUrl = "http://$ip:${CastService.PORT}/?t=$pendingToken"
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -123,6 +129,7 @@ class MainActivity : Activity() {
             .putExtra(CastService.EXTRA_TOKEN, pendingToken)
             .putExtra(CastService.EXTRA_W, prefs.getInt("w", 1340))
             .putExtra(CastService.EXTRA_H, prefs.getInt("h", 800))
+            .putExtra(CastService.EXTRA_FILL, prefs.getBoolean("fill", true))
         startForegroundService(i)
         prefs.edit().putString("url", pendingUrl).apply()
         showSession(pendingUrl)

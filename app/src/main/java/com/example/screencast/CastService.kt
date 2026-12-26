@@ -31,6 +31,7 @@ class CastService : Service() {
         const val EXTRA_TOKEN = "token"
         const val EXTRA_W = "w"            // ширина экрана планшета
         const val EXTRA_H = "h"            // высота экрана планшета
+        const val EXTRA_FILL = "fill"      // заполнять экран планшета (обрезка краёв)
         const val PORT = 8080
         private const val FPS = 25
         private const val JPEG_QUALITY = 60
@@ -47,6 +48,9 @@ class CastService : Service() {
 
     private var boxW = 1340                // кадр вписывается в прямоугольник boxW x boxH
     private var boxH = 800
+    private var fill = true                // горизонтальный экран: обрезаем по пропорциям планшета, без чёрных полей
+    private var cropW = 0
+    private var cropH = 0
     private var curW = 0
     private var curH = 0
     private var lastSent = 0L
@@ -68,6 +72,7 @@ class CastService : Service() {
         val token = intent.getStringExtra(EXTRA_TOKEN) ?: ""
         boxW = intent.getIntExtra(EXTRA_W, 1340)
         boxH = intent.getIntExtra(EXTRA_H, 800)
+        fill = intent.getBooleanExtra(EXTRA_FILL, true)
         if (data == null) { stopSelf(); return START_NOT_STICKY }
 
         try {
@@ -110,10 +115,22 @@ class CastService : Service() {
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION")
         displayManager.getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(dm)
-        // Вписываем экран телефона в разрешение планшета (пропорции сохраняются, без увеличения)
-        val scale = minOf(1f, boxW.toFloat() / dm.widthPixels, boxH.toFloat() / dm.heightPixels)
-        val w = maxOf(2, (dm.widthPixels * scale).toInt() and 1.inv())
-        val h = maxOf(2, (dm.heightPixels * scale).toInt() and 1.inv())
+        val pw = dm.widthPixels
+        val ph = dm.heightPixels
+        val cover = fill && pw >= ph      // заполнение только для горизонтального экрана
+        val scale = if (cover)
+            minOf(1f, maxOf(boxW.toFloat() / pw, boxH.toFloat() / ph))      // покрыть весь планшет
+        else
+            minOf(1f, boxW.toFloat() / pw, boxH.toFloat() / ph)             // вписать целиком
+        val w = maxOf(2, (pw * scale).toInt() and 1.inv())
+        val h = maxOf(2, (ph * scale).toInt() and 1.inv())
+        if (cover) {
+            // центральная часть кадра с пропорциями планшета
+            cropW = maxOf(2, minOf(w, (h * boxW.toFloat() / boxH).toInt()) and 1.inv())
+            cropH = maxOf(2, minOf(h, (w * boxH.toFloat() / boxW).toInt()) and 1.inv())
+        } else {
+            cropW = w; cropH = h
+        }
         return Triple(w, h, dm.densityDpi)
     }
 
@@ -174,7 +191,11 @@ class CastService : Service() {
                 bmp = b
             }
             b!!.copyPixelsFromBuffer(p.buffer)
-            val cropped = if (bw != img.width) Bitmap.createBitmap(b, 0, 0, img.width, img.height) else b
+            val cw = minOf(cropW, img.width)
+            val ch = minOf(cropH, img.height)
+            val x0 = (img.width - cw) / 2
+            val y0 = (img.height - ch) / 2
+            val cropped = if (bw != cw || b.height != ch) Bitmap.createBitmap(b, x0, y0, cw, ch) else b
             out.reset()
             cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
             if (cropped !== b) cropped.recycle()
