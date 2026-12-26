@@ -1,0 +1,231 @@
+package com.example.screencast
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.UUID
+
+class MainActivity : Activity() {
+
+    private val REQ_CAPTURE = 100
+    private lateinit var qrView: ImageView
+    private lateinit var urlView: TextView
+    private lateinit var hint: TextView
+    private lateinit var startBtn: Button
+    private lateinit var stopBtn: Button
+    private lateinit var wEdit: EditText
+    private lateinit var hEdit: EditText
+    private lateinit var updEdit: EditText
+    private lateinit var updStatus: TextView
+    private var pendingUrl = ""
+    private var pendingToken = ""
+    private val prefs by lazy { getSharedPreferences("cast", MODE_PRIVATE) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(pad, pad * 2, pad, pad)
+        }
+        root.addView(TextView(this).apply { text = "Трансляция на планшеты"; textSize = 22f; gravity = Gravity.CENTER })
+
+        wEdit = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("w", 1340).toString()); minEms = 4; gravity = Gravity.CENTER }
+        hEdit = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("h", 800).toString()); minEms = 4; gravity = Gravity.CENTER }
+        val sizeRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            addView(TextView(context).apply { text = "Разрешение планшета: " })
+            addView(wEdit)
+            addView(TextView(context).apply { text = " × " })
+            addView(hEdit)
+        }
+
+        startBtn = Button(this).apply { text = "Создать сессию и начать трансляцию"; setOnClickListener { onStartClicked() } }
+        stopBtn = Button(this).apply { text = "Остановить"; setOnClickListener { onStopClicked() } }
+        qrView = ImageView(this).apply { adjustViewBounds = true }
+        urlView = TextView(this).apply { textSize = 14f; gravity = Gravity.CENTER; setTextIsSelectable(true) }
+        hint = TextView(this).apply {
+            text = "Наведите камеру планшета на QR-код и откройте ссылку в Chrome. " +
+                "В окне доступа к экрану выберите «Весь экран»."
+            gravity = Gravity.CENTER
+        }
+        root.addView(sizeRow); root.addView(startBtn); root.addView(qrView, LinearLayout.LayoutParams(-1, -2))
+        root.addView(urlView); root.addView(hint); root.addView(stopBtn)
+
+        updEdit = EditText(this).apply {
+            hint = "Адрес обновлений (GitHub Releases или JSON)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(prefs.getString("upd", Updater.DEFAULT_URL))
+            textSize = 12f
+        }
+        updStatus = TextView(this).apply { text = "Версия " + currentVersion(); gravity = Gravity.CENTER }
+        val updBtn = Button(this).apply { text = "Проверить обновления"; setOnClickListener { checkUpdates(true) } }
+        root.addView(updEdit, LinearLayout.LayoutParams(-1, -2)); root.addView(updBtn); root.addView(updStatus)
+        setContentView(ScrollView(this).apply { addView(root) })
+
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        if (updEdit.text.isNotBlank()) checkUpdates(false)   // тихая проверка при запуске
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val url = prefs.getString("url", null)
+        if (CastService.running && url != null) showSession(url) else showIdle()
+    }
+
+    private fun onStartClicked() {
+        val ip = ipAddress()
+        if (ip == null) {
+            Toast.makeText(this, "Нет Wi-Fi. Подключитесь к той же сети, что и планшеты.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val w = wEdit.text.toString().toIntOrNull()?.coerceIn(200, 4000) ?: 1340
+        val h = hEdit.text.toString().toIntOrNull()?.coerceIn(200, 4000) ?: 800
+        prefs.edit().putInt("w", w).putInt("h", h).apply()
+        pendingToken = UUID.randomUUID().toString().replace("-", "").take(10)
+        pendingUrl = "http://$ip:${CastService.PORT}/?t=$pendingToken"
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        @Suppress("DEPRECATION")
+        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_CAPTURE || resultCode != RESULT_OK || data == null) return
+        stopService(Intent(this, CastService::class.java))
+        val i = Intent(this, CastService::class.java)
+            .putExtra(CastService.EXTRA_CODE, resultCode)
+            .putExtra(CastService.EXTRA_DATA, data)
+            .putExtra(CastService.EXTRA_TOKEN, pendingToken)
+            .putExtra(CastService.EXTRA_W, prefs.getInt("w", 1340))
+            .putExtra(CastService.EXTRA_H, prefs.getInt("h", 800))
+        startForegroundService(i)
+        prefs.edit().putString("url", pendingUrl).apply()
+        showSession(pendingUrl)
+    }
+
+    private fun onStopClicked() {
+        stopService(Intent(this, CastService::class.java))
+        showIdle()
+    }
+
+    private fun showSession(url: String) {
+        qrView.setImageBitmap(makeQr(url))
+        urlView.text = url
+        qrView.visibility = android.view.View.VISIBLE
+        urlView.visibility = android.view.View.VISIBLE
+        hint.visibility = android.view.View.VISIBLE
+        stopBtn.visibility = android.view.View.VISIBLE
+        startBtn.text = "Новая сессия"
+    }
+
+    private fun showIdle() {
+        qrView.visibility = android.view.View.GONE
+        urlView.visibility = android.view.View.GONE
+        hint.visibility = android.view.View.GONE
+        stopBtn.visibility = android.view.View.GONE
+        startBtn.text = "Создать сессию и начать трансляцию"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentVersion(): String =
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
+
+    private fun checkUpdates(manual: Boolean) {
+        val url = updEdit.text.toString().trim()
+        if (url.isEmpty()) {
+            if (manual) Toast.makeText(this, "Укажите адрес обновлений", Toast.LENGTH_LONG).show()
+            return
+        }
+        prefs.edit().putString("upd", url).apply()
+        if (manual) updStatus.text = "Проверка…"
+        Thread {
+            val info = try { Updater.fetchInfo(url) } catch (e: Exception) { null }
+            runOnUiThread {
+                if (info == null) {
+                    if (manual) updStatus.text = "Не удалось проверить обновления"
+                } else if (Updater.isNewer(info.versionName, currentVersion())) {
+                    updStatus.text = "Доступна версия " + info.versionName
+                    askInstall(info)
+                } else if (manual) {
+                    updStatus.text = "Установлена последняя версия (" + currentVersion() + ")"
+                }
+            }
+        }.start()
+    }
+
+    private fun askInstall(info: Updater.Info) {
+        AlertDialog.Builder(this)
+            .setTitle("Доступна версия " + info.versionName)
+            .setMessage(info.notes.take(500).ifBlank { "Установить обновление?" })
+            .setPositiveButton("Обновить") { _, _ -> startUpdate(info) }
+            .setNegativeButton("Позже", null)
+            .show()
+    }
+
+    private fun startUpdate(info: Updater.Info) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, "Разрешите установку из этого приложения и нажмите «Обновить» снова", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + packageName)))
+            return
+        }
+        updStatus.text = "Загрузка…"
+        Thread {
+            try {
+                val f = File(cacheDir, "update.apk")
+                Updater.download(info.apkUrl, f) { p -> runOnUiThread { updStatus.text = "Загрузка… " + p + "%" } }
+                runOnUiThread {
+                    updStatus.text = "Установка…"
+                    try { Updater.install(this, f) } catch (e: Exception) { updStatus.text = "Ошибка установки: " + e.message }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { updStatus.text = "Ошибка загрузки: " + e.message }
+            }
+        }.start()
+    }
+
+    private fun makeQr(text: String, size: Int = 700): Bitmap {
+        val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+        for (x in 0 until size) for (y in 0 until size)
+            bmp.setPixel(x, y, if (m.get(x, y)) Color.BLACK else Color.WHITE)
+        return bmp
+    }
+
+    /** IPv4 телефона в Wi-Fi (или при раздаче интернета с телефона). */
+    private fun ipAddress(): String? {
+        val found = mutableListOf<Pair<String, String>>()
+        for (ni in NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()) {
+            if (!ni.isUp || ni.isLoopback) continue
+            for (a in ni.inetAddresses.toList()) {
+                if (a is Inet4Address && a.isSiteLocalAddress) found.add(ni.name to a.hostAddress!!)
+            }
+        }
+        val wifi = found.firstOrNull { it.first.startsWith("wlan") || it.first.startsWith("swlan") || it.first.startsWith("ap") }
+        return (wifi ?: found.firstOrNull())?.second
+    }
+}

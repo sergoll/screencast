@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ScreenCast</title>
+<style>
+ html,body{margin:0;height:100%;background:#000;overflow:hidden}
+ canvas{width:100%;height:100%;object-fit:contain;display:block}
+ #ui{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);display:flex;gap:12px;
+     align-items:center;background:#000b;color:#fff;padding:10px 16px;border-radius:14px;
+     font:15px sans-serif;transition:opacity .3s}
+ #ui input{width:200px} #ui button{font-size:20px;background:none;border:0;color:#fff}
+ #st{position:fixed;top:14px;left:50%;transform:translateX(-50%);color:#fff;font:14px sans-serif;
+     background:#000a;padding:6px 12px;border-radius:10px}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="st">Подключение…</div>
+<div id="ui">
+  Задержка <input id="d" type="range" min="0" max="1000" step="10" value="0">
+  <span id="v">0 мс</span>
+  <button id="f" title="Полный экран">⛶</button>
+</div>
+<script>
+const c=document.getElementById('c'), g=c.getContext('2d');
+const d=document.getElementById('d'), v=document.getElementById('v');
+const st=document.getElementById('st'), ui=document.getElementById('ui');
+const q=[]; let delay=+localStorage.getItem('delay')||0;
+d.value=delay; v.textContent=delay+' мс';
+d.oninput=()=>{delay=+d.value; v.textContent=delay+' мс'; localStorage.setItem('delay',delay)};
+document.getElementById('f').onclick=()=>{
+  if(document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen();
+};
+
+const T=new URLSearchParams(location.search).get('t')||'';
+function connect(){
+  st.style.display='block'; st.textContent='Подключение…';
+  const ws=new WebSocket('ws://'+location.host+'/ws?t='+encodeURIComponent(T));
+  ws.binaryType='blob';
+  ws.onopen=()=>{st.style.display='none'};
+  ws.onmessage=async e=>{
+    const bmp=await createImageBitmap(e.data);
+    q.push({bmp:bmp,t:performance.now()+delay});
+    while(q.length>120){q.shift().bmp.close()}
+  };
+  ws.onclose=()=>{st.style.display='block'; st.textContent='Нет связи, переподключение…'; setTimeout(connect,1000)};
+}
+connect();
+
+(function loop(){
+  let frame=null;
+  while(q.length && q[0].t<=performance.now()){ if(frame) frame.bmp.close(); frame=q.shift(); }
+  if(frame){
+    if(c.width!==frame.bmp.width||c.height!==frame.bmp.height){c.width=frame.bmp.width;c.height=frame.bmp.height}
+    g.drawImage(frame.bmp,0,0); frame.bmp.close();
+  }
+  requestAnimationFrame(loop);
+})();
+
+let h; function show(){ui.style.opacity=1;clearTimeout(h);h=setTimeout(()=>ui.style.opacity=0,3000)}
+addEventListener('pointerdown',show); show();
+</script></body></html>

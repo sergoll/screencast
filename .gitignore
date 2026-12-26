@@ -1,0 +1,26 @@
+# Gradle and Android build output
+.gradle/
+build/
+app/build/
+.kotlin/
+captures/
+*.hprof
+
+# Local SDK path and IDE state
+local.properties
+.idea/
+*.iml
+
+# Signing keys must never be published
+*.jks
+*.keystore
+signing/
+
+# Distributable binaries belong in GitHub Releases, not in the source tree
+dist/
+*.apk
+*.aab
+
+# OS files
+.DS_Store
+Thumbs.db
